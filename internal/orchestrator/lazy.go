@@ -15,10 +15,10 @@ import (
 // emulators. It binds the port immediately but only starts the container when
 // the first connection arrives.
 type LazyService struct {
-	name     string
-	config   ContainerConfig
-	runtime  ContainerRuntime
-	logger   *log.Logger
+	name    string
+	config  ContainerConfig
+	runtime ContainerRuntime
+	logger  *log.Logger
 
 	mu          sync.Mutex
 	containerID string
@@ -168,22 +168,26 @@ func (s *LazyService) ensureContainer(ctx context.Context) (string, error) {
 	return s.hostAddr, nil
 }
 
-// waitForReady polls TCP until the port is accepting connections.
+// waitForReady polls TCP until the port is accepting connections. The window is
+// generous because a cold start of the Java-based Pub/Sub emulator can take
+// 10-20s to open its port; a too-short timeout makes ensureContainer tear the
+// container down and restart it mid-boot, so it never converges. Returns as soon
+// as the port accepts a connection.
 func (s *LazyService) waitForReady(ctx context.Context, addr string) error {
-	for i := 0; i < 60; i++ {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	for {
+		conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
 		if err == nil {
 			conn.Close()
 			return nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timeout waiting for %s to become ready", addr)
+		case <-time.After(300 * time.Millisecond):
+		}
 	}
-	return fmt.Errorf("timeout waiting for %s to become ready", addr)
 }
 
 // shutdown stops and removes the container if running.

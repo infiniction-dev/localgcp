@@ -18,7 +18,7 @@ func TestDockerRunnerRealExecution(t *testing.T) {
 	if !rt.Available() {
 		t.Skip("Docker not available")
 	}
-	runner := NewDockerRunner(rt)
+	runner := NewDockerRunner(rt, nil)
 	ctx := context.Background()
 
 	code, err := runner.RunTask(ctx, TaskSpec{
