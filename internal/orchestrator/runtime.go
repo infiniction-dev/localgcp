@@ -18,9 +18,24 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/client"
 	"github.com/docker/go-connections/nat"
 )
+
+// orchestratorNetwork is the user-defined bridge network that localgcp and the
+// sibling emulator/job containers it spawns all join, so they can reach each
+// other by container name via Docker's embedded DNS. This is required when
+// localgcp itself runs inside a container: the sibling's host-published port
+// lives in the *host* network namespace, so dialing 127.0.0.1 from localgcp's
+// own namespace never reaches it. A shared user-defined network (name DNS only
+// works there, not on the default bridge) fixes that platform-independently.
+const orchestratorNetwork = "localgcp"
+
+// SelfNetworkAlias is the DNS name localgcp gives its own container on
+// orchestratorNetwork, so spawned job containers can reach localgcp's services
+// at e.g. localgcp:4443 without depending on host.docker.internal.
+const SelfNetworkAlias = "localgcp"
 
 // ContainerRuntime abstracts Docker operations for testability.
 type ContainerRuntime interface {
@@ -56,6 +71,14 @@ type DockerRuntime struct {
 	cli    *client.Client
 	logger *log.Logger
 	avail  bool
+
+	// containerNet is true when localgcp is running inside a container and has
+	// successfully joined orchestratorNetwork. In that mode, spawned containers
+	// are attached to that network and addressed by container name (Docker DNS)
+	// instead of by host-published 127.0.0.1 ports.
+	containerNet bool
+	selfID       string // localgcp's own container ID (empty when on-host)
+	netName      string // orchestratorNetwork once ensured
 }
 
 // NewDockerRuntime creates a Docker runtime. If Docker is unavailable, Available() returns false.
@@ -86,7 +109,9 @@ func NewDockerRuntime(logger *log.Logger) *DockerRuntime {
 			} else {
 				logger.Printf("Docker available")
 			}
-			return &DockerRuntime{cli: cli, logger: logger, avail: true}
+			d := &DockerRuntime{cli: cli, logger: logger, avail: true}
+			d.setupNetwork(context.Background())
+			return d
 		}
 	}
 
@@ -175,6 +200,112 @@ func activeDockerContextEndpoint() string {
 
 func (d *DockerRuntime) Available() bool { return d.avail }
 
+// Containerized reports whether localgcp is running inside a container and has
+// joined orchestratorNetwork. When true, spawned job containers can reach
+// localgcp's own services at SelfNetworkAlias:<port> over that network.
+func (d *DockerRuntime) Containerized() bool { return d.containerNet }
+
+// setupNetwork detects whether localgcp is running inside a container and, if
+// so, ensures the shared orchestratorNetwork exists and connects localgcp's own
+// container to it (aliased as selfAlias). On success, containerNet is set and
+// all spawned containers are addressed by name over that network. Best-effort:
+// any failure leaves containerNet=false so addressing falls back to the legacy
+// host-loopback path (correct when localgcp runs directly on the host).
+func (d *DockerRuntime) setupNetwork(ctx context.Context) {
+	host, err := os.Hostname()
+	if err != nil {
+		return
+	}
+	// Inside a container, the hostname is the container ID, which the daemon
+	// (reached via the mounted socket) can inspect. On the host this fails,
+	// which is exactly how we detect we are not containerized.
+	info, err := d.cli.ContainerInspect(ctx, host)
+	if err != nil {
+		return // on-host: keep legacy 127.0.0.1 addressing
+	}
+	d.selfID = info.ID
+
+	if err := d.ensureNetwork(ctx); err != nil {
+		d.logger.Printf("warning: could not create Docker network %q: %v; "+
+			"orchestrated services (Pub/Sub) may be unreachable from inside this container", orchestratorNetwork, err)
+		return
+	}
+	if err := d.connectContainer(ctx, d.selfID, []string{SelfNetworkAlias}); err != nil {
+		d.logger.Printf("warning: could not join Docker network %q: %v; "+
+			"orchestrated services (Pub/Sub) may be unreachable from inside this container", orchestratorNetwork, err)
+		return
+	}
+	d.containerNet = true
+	d.logger.Printf("Running inside container %s; orchestrated services will use Docker network %q", shortID(info.ID), d.netName)
+}
+
+// ensureNetwork makes sure orchestratorNetwork exists (idempotent).
+func (d *DockerRuntime) ensureNetwork(ctx context.Context) error {
+	d.netName = orchestratorNetwork
+	nets, err := d.cli.NetworkList(ctx, network.ListOptions{
+		Filters: filters.NewArgs(filters.Arg("name", orchestratorNetwork)),
+	})
+	if err == nil {
+		for _, n := range nets {
+			if n.Name == orchestratorNetwork {
+				return nil // already exists
+			}
+		}
+	}
+	_, err = d.cli.NetworkCreate(ctx, orchestratorNetwork, network.CreateOptions{Driver: "bridge"})
+	if err != nil && !ignorableNetErr(err) {
+		return err
+	}
+	return nil
+}
+
+// connectContainer attaches a container to orchestratorNetwork (idempotent).
+func (d *DockerRuntime) connectContainer(ctx context.Context, id string, aliases []string) error {
+	err := d.cli.NetworkConnect(ctx, d.netName, id, &network.EndpointSettings{Aliases: aliases})
+	if err != nil && !ignorableNetErr(err) {
+		return err
+	}
+	return nil
+}
+
+// networkingConfig returns the NetworkingConfig to attach a spawned container to
+// orchestratorNetwork, or nil when localgcp is not containerized (legacy path).
+func (d *DockerRuntime) networkingConfig() *network.NetworkingConfig {
+	if !d.containerNet {
+		return nil
+	}
+	return &network.NetworkingConfig{
+		EndpointsConfig: map[string]*network.EndpointSettings{d.netName: {}},
+	}
+}
+
+// dialTarget computes the address the lazy proxy should dial to reach a spawned
+// container. In container-network mode it is the container's own name and
+// internal port (resolved by Docker DNS); otherwise the host-published loopback
+// address. Pure function for testability.
+func dialTarget(containerNet bool, containerName, internalPort, hostPort string) string {
+	if containerNet {
+		return net.JoinHostPort(containerName, internalPort)
+	}
+	return net.JoinHostPort("127.0.0.1", hostPort)
+}
+
+// ignorableNetErr reports whether a network create/connect error is a benign
+// "already there" race that can be treated as success.
+func ignorableNetErr(err error) bool {
+	s := err.Error()
+	return strings.Contains(s, "already exists") ||
+		strings.Contains(s, "already connected") ||
+		strings.Contains(s, "endpoint with name")
+}
+
+func shortID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
 func (d *DockerRuntime) Pull(ctx context.Context, img string) error {
 	d.logger.Printf("Pulling %s (may take 30s on first run)...", img)
 	reader, err := d.cli.ImagePull(ctx, img, image.PullOptions{})
@@ -223,7 +354,7 @@ func (d *DockerRuntime) Create(ctx context.Context, cfg ContainerConfig) (string
 		hostCfg.Binds = binds
 	}
 
-	resp, err := d.cli.ContainerCreate(ctx, containerCfg, hostCfg, nil, nil, cfg.Name)
+	resp, err := d.cli.ContainerCreate(ctx, containerCfg, hostCfg, d.networkingConfig(), nil, cfg.Name)
 	if err != nil {
 		return "", fmt.Errorf("container create %s: %w", cfg.Name, err)
 	}
@@ -250,7 +381,7 @@ func (d *DockerRuntime) RunToCompletion(ctx context.Context, cfg ContainerConfig
 	}
 
 	create := func() (string, error) {
-		resp, err := d.cli.ContainerCreate(ctx, containerCfg, hostCfg, nil, nil, cfg.Name)
+		resp, err := d.cli.ContainerCreate(ctx, containerCfg, hostCfg, d.networkingConfig(), nil, cfg.Name)
 		return resp.ID, err
 	}
 
@@ -295,13 +426,26 @@ func (d *DockerRuntime) HostPort(ctx context.Context, id string, containerPort s
 	if err != nil {
 		return "", fmt.Errorf("inspect %s: %w", id, err)
 	}
+	internalPort := strings.TrimSuffix(containerPort, "/tcp")
 
-	port, _ := nat.NewPort("tcp", strings.TrimSuffix(containerPort, "/tcp"))
+	// Container-network mode: reach the sibling by its container name over the
+	// shared network. Ensure it is attached first — the reuse path (an existing
+	// container from a prior run) skips Create, so it may not be on our network.
+	if d.containerNet {
+		if err := d.connectContainer(ctx, id, nil); err != nil {
+			return "", fmt.Errorf("attach %s to network %s: %w", id, d.netName, err)
+		}
+		name := strings.TrimPrefix(info.Name, "/")
+		return dialTarget(true, name, internalPort, ""), nil
+	}
+
+	// Host mode: dial the host-published loopback port.
+	port, _ := nat.NewPort("tcp", internalPort)
 	bindings, ok := info.NetworkSettings.Ports[port]
 	if !ok || len(bindings) == 0 {
 		return "", fmt.Errorf("no host port for %s", containerPort)
 	}
-	return net.JoinHostPort("127.0.0.1", bindings[0].HostPort), nil
+	return dialTarget(false, "", internalPort, bindings[0].HostPort), nil
 }
 
 func (d *DockerRuntime) FindExisting(ctx context.Context, name string) (string, bool, error) {

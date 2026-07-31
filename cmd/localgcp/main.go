@@ -66,7 +66,20 @@ func upCmd() *cobra.Command {
 				if rt.Available() {
 					rt.CleanupOrphans(cmd.Context(), "localgcp-")
 					dockerRuntime = rt
-					jobRunner = job.NewDockerRunner(rt)
+					// When localgcp runs containerized, spawned job containers reach
+					// its emulators over the shared Docker network at
+					// SelfNetworkAlias:<port>. Inject those as defaults so jobs work
+					// without the caller hardcoding host.docker.internal; task-set
+					// values still win (override-safe).
+					var jobEnvDefaults []string
+					if rt.Containerized() {
+						jobEnvDefaults = []string{
+							fmt.Sprintf("STORAGE_EMULATOR_HOST=%s:%d", orchestrator.SelfNetworkAlias, cfg.PortGCS),
+							fmt.Sprintf("PUBSUB_EMULATOR_HOST=%s:%d", orchestrator.SelfNetworkAlias, cfg.PortPubSub),
+							fmt.Sprintf("FIRESTORE_EMULATOR_HOST=%s:%d", orchestrator.SelfNetworkAlias, cfg.PortFirestore),
+						}
+					}
+					jobRunner = job.NewDockerRunner(rt, jobEnvDefaults)
 				}
 			}
 

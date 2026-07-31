@@ -12,4 +12,11 @@ COPY --from=build /localgcp /usr/local/bin/localgcp
 # Cloud Storage 4443 · Pub/Sub 8085 · Cloud Run (+ Jobs) 8093
 EXPOSE 4443 8085 8093
 ENTRYPOINT ["localgcp"]
-CMD ["up", "--no-docker"]
+# Default to full docker mode: with the host Docker socket mounted
+# (-v /var/run/docker.sock:/var/run/docker.sock) this enables the orchestrated
+# Pub/Sub emulator and real Cloud Run Jobs. localgcp detects that it is running
+# in a container and reaches the sibling/job containers over a shared Docker
+# network (see internal/orchestrator). Without a mounted socket it degrades
+# gracefully: Pub/Sub and real Jobs are skipped (add --no-docker to silence the
+# Docker-unavailable warning).
+CMD ["up"]
