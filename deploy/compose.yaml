@@ -11,7 +11,7 @@
 # `gcloud auth configure-docker` for Artifact Registry).
 services:
   localgcp:
-    image: ghcr.io/infiniction-dev/localgcp:latest   # externally built (Release -> GHCR)
+    image: ghcr.io/infiniction-dev/localgcp:0.2.0   # externally built (Release -> GHCR); pin a tag over :latest
     command: ["up", "--data-dir", "/data"]
     ports:
       - "127.0.0.1:4443:4443"   # Cloud Storage    (STORAGE_EMULATOR_HOST)

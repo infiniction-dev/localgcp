@@ -4,7 +4,10 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -o /localgcp ./cmd/localgcp
+# VERSION is injected by the release workflow (docker/metadata-action version
+# output) so `localgcp --version` reports the released tag; defaults to "dev".
+ARG VERSION=dev
+RUN CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=${VERSION}" -o /localgcp ./cmd/localgcp
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates
