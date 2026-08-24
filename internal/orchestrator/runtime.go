@@ -20,6 +20,7 @@ import (
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
 )
 
@@ -406,6 +407,18 @@ func (d *DockerRuntime) RunToCompletion(ctx context.Context, cfg ContainerConfig
 	case err := <-errCh:
 		return -1, fmt.Errorf("container wait %s: %w", cfg.Name, err)
 	case status := <-statusCh:
+		logs, err := d.cli.ContainerLogs(ctx, id, container.LogsOptions{
+			ShowStdout: true,
+			ShowStderr: true,
+		})
+		if err != nil {
+			d.logger.Printf("warning: could not read container logs for %s: %v", cfg.Name, err)
+		} else {
+			defer logs.Close()
+			if _, err := stdcopy.StdCopy(d.logger.Writer(), d.logger.Writer(), logs); err != nil {
+				d.logger.Printf("warning: could not relay container logs for %s: %v", cfg.Name, err)
+			}
+		}
 		return int(status.StatusCode), nil
 	case <-ctx.Done():
 		return -1, ctx.Err()

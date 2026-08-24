@@ -3,11 +3,49 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"log"
 	"os"
 	"testing"
 )
+
+func TestRunToCompletionRelaysLogsAndRemovesContainer(t *testing.T) {
+	var logs bytes.Buffer
+	rt := NewDockerRuntime(log.New(&logs, "[it] ", 0))
+	if !rt.Available() {
+		t.Skip("Docker not available")
+	}
+
+	const (
+		containerName = "localgcp-it-run-to-completion-logs"
+		stdoutMarker  = "localgcp-it-stdout-marker"
+		stderrMarker  = "localgcp-it-stderr-marker"
+	)
+	code, err := rt.RunToCompletion(context.Background(), ContainerConfig{
+		Name:  containerName,
+		Image: "alpine:3.21",
+		Cmd: []string{"/bin/sh", "-c",
+			"printf '" + stdoutMarker + "\\n'; printf '" + stderrMarker + "\\n' >&2; exit 7"},
+	})
+	if err != nil {
+		t.Fatalf("RunToCompletion: %v", err)
+	}
+	if code != 7 {
+		t.Fatalf("exit code = %d, want 7", code)
+	}
+	if !bytes.Contains(logs.Bytes(), []byte(stdoutMarker)) {
+		t.Errorf("parent logs missing stdout marker; logs=%q", logs.String())
+	}
+	if !bytes.Contains(logs.Bytes(), []byte(stderrMarker)) {
+		t.Errorf("parent logs missing stderr marker; logs=%q", logs.String())
+	}
+	if _, found, err := rt.FindExisting(context.Background(), containerName); err != nil {
+		t.Fatalf("find completed container: %v", err)
+	} else if found {
+		t.Fatal("completed container was not removed")
+	}
+}
 
 // TestContainerNetworkAttachment verifies that, in container-network mode, a
 // spawned container is attached to orchestratorNetwork and HostPort addresses it
